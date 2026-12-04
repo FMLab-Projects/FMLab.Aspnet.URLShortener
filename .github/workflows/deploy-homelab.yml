@@ -1,13 +1,13 @@
-# Deploys the API to the homelab instead of AWS EC2 (see deploy.yml.disabled).
+# Deploys the API to the homelab k3s cluster (namespace `applications`).
 #
-# Required self-hosted runner: labeled [self-hosted, linux, homelab, fmlab, x64],
-# with Docker available and connectivity to the shared `homelab-network` Docker
-# network (Postgres, Redis and Traefik already run there — see docker/docker-compose.homelab.yml).
+# Images are built on GitHub-hosted runners (no Docker on the cluster host).
+# The deploy job runs on the self-hosted runner (labels: self-hosted, linux,
+# homelab, fmlab, x64) using a namespace-scoped ServiceAccount kubeconfig at
+# /home/fagner/.kube/ci-config (Role `ci-deployer`: patch Deployments, create
+# Jobs/ConfigMaps in `applications`; no access to Secrets or other namespaces).
 #
-# Required on the runner host:
-#   A secrets file at the path named by the HOMELAB_ENV_FILE repository variable
-#   (default: /home/fagner/homelab/applications/url-shortener/.env) — copy
-#   docker/.env.homelab.example there and fill it in.
+# Flow: DB migrations (Job running infra/db/*.sql) -> set image -> rollout
+# status -> automatic `rollout undo` if the rollout does not become ready.
 
 name: Deploy Homelab
 
@@ -117,7 +117,7 @@ jobs:
             **Imagem**: `ghcr.io/${{ steps.image.outputs.owner }}/fmlab-url-shortener:${{ steps.tag.outputs.new_version }}`
 
   deploy:
-    name: Deploy homelab
+    name: Deploy k3s
     needs: release
     if: needs.release.outputs.version != ''
 
@@ -130,92 +130,102 @@ jobs:
 
     permissions:
       contents: read
-      packages: read
 
     # There is one runner in the house: a hung deploy must not hold the next one.
-    timeout-minutes: 20
+    timeout-minutes: 15
 
     env:
-      COMPOSE_FILE: docker/docker-compose.homelab.yml
-      ENV_FILE: ${{ vars.HOMELAB_ENV_FILE || '/home/fagner/homelab/applications/url-shortener/.env' }}
-      IMAGE_OWNER: ${{ needs.release.outputs.owner }}
-      IMAGE_TAG: ${{ needs.release.outputs.version }}
+      KUBECONFIG: /home/fagner/.kube/ci-config
+      IMAGE: ghcr.io/${{ needs.release.outputs.owner }}/fmlab-url-shortener
+      TAG: ${{ needs.release.outputs.version }}
 
     steps:
       - name: Checkout the released commit
         uses: actions/checkout@v4
 
-      - name: Verify secrets file exists
+      # Same behaviour as the compose flow: every *.sql in infra/db runs on each
+      # deploy, in order, so the scripts must stay re-runnable. Credentials come
+      # from the `url-shortener` Secret; the runner itself never reads it.
+      - name: Run DB migrations (Job)
         run: |
-          if [ ! -f "$ENV_FILE" ]; then
-            echo "::error::Secrets file not found at $ENV_FILE — copy docker/.env.homelab.example there and fill it in."
+          set -euo pipefail
+          JOB="url-shortener-migrate-${GITHUB_RUN_ID}"
+
+          kubectl create configmap url-shortener-sql --from-file=infra/db \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          sed "s/__JOB__/${JOB}/" <<'EOF' | kubectl apply -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: __JOB__
+          spec:
+            backoffLimit: 0
+            ttlSecondsAfterFinished: 600
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: psql
+                    image: postgres:17.12
+                    command: ["sh", "-c"]
+                    args:
+                      - 'for f in $(ls /sql/*.sql | sort); do echo "Running $f..."; psql -f "$f" || exit 1; done'
+                    env:
+                      - { name: PGHOST, value: postgres.infrastructure.svc.cluster.local }
+                      - { name: PGPORT, value: "5432" }
+                      - name: PGDATABASE
+                        valueFrom: { secretKeyRef: { name: url-shortener, key: DB_NAME } }
+                      - name: PGUSER
+                        valueFrom: { secretKeyRef: { name: url-shortener, key: DB_USER } }
+                      - name: PGPASSWORD
+                        valueFrom: { secretKeyRef: { name: url-shortener, key: DB_PASSWORD } }
+                    volumeMounts:
+                      - { name: sql, mountPath: /sql, readOnly: true }
+                volumes:
+                  - name: sql
+                    configMap: { name: url-shortener-sql }
+          EOF
+
+          for i in $(seq 1 60); do
+            ok="$(kubectl get job "$JOB" -o jsonpath='{.status.succeeded}')"
+            ko="$(kubectl get job "$JOB" -o jsonpath='{.status.failed}')"
+            [ "${ok:-0}" -ge 1 ] && break
+            if [ "${ko:-0}" -ge 1 ]; then
+              echo "::error::migration job failed"
+              kubectl logs "job/$JOB" --tail=100 || true
+              exit 1
+            fi
+            sleep 3
+          done
+          [ "${ok:-0}" -ge 1 ] || { echo "::error::migration job timed out"; kubectl logs "job/$JOB" --tail=100 || true; exit 1; }
+          kubectl logs "job/$JOB" --tail=50
+
+      # The only container in the pod is named `api` (k8s/applications/url-shortener).
+      - name: Roll out the new image
+        run: |
+          set -euo pipefail
+          kubectl set image deployment/url-shortener api="${IMAGE}:${TAG}"
+          if ! kubectl rollout status deployment/url-shortener --timeout=240s; then
+            echo "::error::rollout did not become ready — rolling back"
+            kubectl logs deployment/url-shortener --tail=100 || true
+            kubectl rollout undo deployment/url-shortener
+            kubectl rollout status deployment/url-shortener --timeout=120s || true
             exit 1
           fi
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Runs against the shared Postgres over homelab-network — no local DB
-      # container in docker-compose.homelab.yml. Scripts are not guaranteed
-      # idempotent, same as the previous EC2 workflow's migrate job.
-      - name: Run DB migrations
+      # Through Traefik on the node itself, so it does not depend on Cloudflare.
+      - name: Verify health
         run: |
-          set -a
-          . "$ENV_FILE"
-          set +a
-
-          docker run --rm \
-            --network "${HOMELAB_NETWORK:-homelab-network}" \
-            -e PGHOST="$DB_SERVER" -e PGPORT="$DB_PORT" \
-            -e PGUSER="$DB_USER" -e PGPASSWORD="$DB_PASSWORD" -e PGDATABASE="$DB_NAME" \
-            -v "${{ github.workspace }}/infra/db:/sql:ro" \
-            postgres:16-alpine \
-            sh -c 'for f in $(ls /sql/*.sql | sort); do echo "Running $f..."; psql -f "$f" || exit 1; done'
-
-      - name: Pull the released API image
-        run: docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" pull api
-
-      # The API's healthcheck (Dockerfile) hits /api/health, which also checks
-      # Postgres and Redis connectivity; `--wait` blocks until it reports healthy.
-      - name: Start the stack
-        run: |
-          docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" \
-            up -d --remove-orphans --wait --wait-timeout 240
-
-      - name: Verify the stack is healthy
-        run: |
-          cid="$(docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps -q api)"
-          if [ -z "$cid" ]; then
-            echo "::error::'api' has no container — the stack did not start."
-            exit 1
-          fi
-          status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")"
-          echo "api: $status"
-          [ "$status" = "healthy" ]
-
-      - name: Dump stack state on failure
-        if: failure()
-        run: |
-          docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps || true
-          docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail=200 || true
-
-      # Untagged leftovers only, and only older than a day: the image this deploy
-      # replaced stays on disk for a while, which is what a manual rollback
-      # (IMAGE_TAG=<previous> docker compose up -d) needs to be fast.
-      - name: Prune dangling images
-        if: always()
-        run: docker image prune -f --filter "until=24h"
+          curl -fsS --retry 5 --retry-delay 3 --retry-connrefused \
+            -H "Host: shortener.fmlab.com.br" http://localhost/api/health
 
       - name: Summary
         run: |
           {
-            echo "### Deploy homelab"
+            echo "### Deploy k3s"
             echo ""
-            echo "- Version: \`${IMAGE_TAG}\`"
-            echo "- Image: \`ghcr.io/${IMAGE_OWNER}/fmlab-url-shortener\`"
+            echo "- Version: \`${TAG}\`"
+            echo "- Image: \`${IMAGE}\`"
             echo "- Commit: \`${GITHUB_SHA}\`"
           } >> "$GITHUB_STEP_SUMMARY"
