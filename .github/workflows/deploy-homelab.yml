@@ -1,10 +1,10 @@
-# Deploys the API to the homelab k3s cluster (namespace `applications`).
+# Deploys the API to the homelab k3s cluster (namespace `url-shortener`).
 #
 # Images are built on GitHub-hosted runners (no Docker on the cluster host).
 # The deploy job runs on the self-hosted runner (labels: self-hosted, linux,
-# homelab, fmlab, x64) using a namespace-scoped ServiceAccount kubeconfig at
-# /home/fagner/.kube/ci-config (Role `ci-deployer`: patch Deployments, create
-# Jobs/ConfigMaps in `applications`; no access to Secrets or other namespaces).
+# homelab, fmlab, x64) using the `ci-deployer` ServiceAccount kubeconfig at
+# /home/fagner/.kube/ci-config (RoleBinding per namespace: patch Deployments, create
+# Jobs/ConfigMaps; no access to Secrets or to namespaces it is not bound in).
 #
 # Flow: DB migrations (Job running infra/db/*.sql) -> set image -> rollout
 # status -> automatic `rollout undo` if the rollout does not become ready.
@@ -136,6 +136,7 @@ jobs:
 
     env:
       KUBECONFIG: /home/fagner/.kube/ci-config
+      NS: url-shortener
       IMAGE: ghcr.io/${{ needs.release.outputs.owner }}/fmlab-url-shortener
       TAG: ${{ needs.release.outputs.version }}
 
@@ -151,10 +152,10 @@ jobs:
           set -euo pipefail
           JOB="url-shortener-migrate-${GITHUB_RUN_ID}"
 
-          kubectl create configmap url-shortener-sql --from-file=infra/db \
-            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "${NS}" create configmap url-shortener-sql --from-file=infra/db \
+            --dry-run=client -o yaml | kubectl -n "${NS}" apply -f -
 
-          sed "s/__JOB__/${JOB}/" <<'EOF' | kubectl apply -f -
+          sed "s/__JOB__/${JOB}/" <<'EOF' | kubectl -n "${NS}" apply -f -
           apiVersion: batch/v1
           kind: Job
           metadata:
@@ -188,29 +189,29 @@ jobs:
           EOF
 
           for i in $(seq 1 60); do
-            ok="$(kubectl get job "$JOB" -o jsonpath='{.status.succeeded}')"
-            ko="$(kubectl get job "$JOB" -o jsonpath='{.status.failed}')"
+            ok="$(kubectl -n "${NS}" get job "$JOB" -o jsonpath='{.status.succeeded}')"
+            ko="$(kubectl -n "${NS}" get job "$JOB" -o jsonpath='{.status.failed}')"
             [ "${ok:-0}" -ge 1 ] && break
             if [ "${ko:-0}" -ge 1 ]; then
               echo "::error::migration job failed"
-              kubectl logs "job/$JOB" --tail=100 || true
+              kubectl -n "${NS}" logs "job/$JOB" --tail=100 || true
               exit 1
             fi
             sleep 3
           done
-          [ "${ok:-0}" -ge 1 ] || { echo "::error::migration job timed out"; kubectl logs "job/$JOB" --tail=100 || true; exit 1; }
-          kubectl logs "job/$JOB" --tail=50
+          [ "${ok:-0}" -ge 1 ] || { echo "::error::migration job timed out"; kubectl -n "${NS}" logs "job/$JOB" --tail=100 || true; exit 1; }
+          kubectl -n "${NS}" logs "job/$JOB" --tail=50
 
       # The only container in the pod is named `api` (k8s/applications/url-shortener).
       - name: Roll out the new image
         run: |
           set -euo pipefail
-          kubectl set image deployment/url-shortener api="${IMAGE}:${TAG}"
-          if ! kubectl rollout status deployment/url-shortener --timeout=240s; then
+          kubectl -n "${NS}" set image deployment/url-shortener api="${IMAGE}:${TAG}"
+          if ! kubectl -n "${NS}" rollout status deployment/url-shortener --timeout=240s; then
             echo "::error::rollout did not become ready — rolling back"
-            kubectl logs deployment/url-shortener --tail=100 || true
-            kubectl rollout undo deployment/url-shortener
-            kubectl rollout status deployment/url-shortener --timeout=120s || true
+            kubectl -n "${NS}" logs deployment/url-shortener --tail=100 || true
+            kubectl -n "${NS}" rollout undo deployment/url-shortener
+            kubectl -n "${NS}" rollout status deployment/url-shortener --timeout=120s || true
             exit 1
           fi
 
