@@ -171,7 +171,7 @@ jobs:
                     image: postgres:17.12
                     command: ["sh", "-c"]
                     args:
-                      - 'for f in $(ls /sql/*.sql | sort); do echo "Running $f..."; psql -f "$f" || exit 1; done'
+                      - 'for i in $(seq 1 30); do pg_isready -q && break; echo "waiting for postgres..."; sleep 2; done; pg_isready -q || exit 1; for f in $(ls /sql/*.sql | sort); do echo "Running $f..."; psql -f "$f" || exit 1; done'
                     env:
                       - { name: PGHOST, value: postgres.infrastructure.svc.cluster.local }
                       - { name: PGPORT, value: "5432" }
